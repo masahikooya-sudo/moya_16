@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <base target="_top" />
+    <meta charset="utf-8" />
+    <style>
+      body { font-family: "Hiragino Sans", "Meiryo", sans-serif; color: #202124; margin: 0; background: #f6f8fc; }
+      .card { max-width: 640px; margin: 32px auto; background: #fff; border-radius: 8px; padding: 24px 28px; box-shadow: 0 1px 3px rgba(0,0,0,.15); }
+      h1 { font-size: 18px; margin: 0 0 16px; }
+      table { border-collapse: collapse; width: 100%; font-size: 14px; }
+      th { text-align: left; color: #5f6368; font-weight: normal; padding: 6px 12px 6px 0; white-space: nowrap; vertical-align: top; width: 7em; }
+      td { padding: 6px 0; white-space: pre-wrap; word-break: break-all; }
+      textarea { width: 100%; box-sizing: border-box; min-height: 72px; font: inherit; padding: 8px; border: 1px solid #dadce0; border-radius: 4px; }
+      .actions { display: flex; gap: 12px; margin-top: 16px; }
+      button { font: inherit; padding: 10px 20px; border-radius: 4px; border: none; cursor: pointer; }
+      .approve { background: #1a73e8; color: #fff; }
+      .reject { background: #fff; color: #d93025; border: 1px solid #d93025; }
+      button:disabled { opacity: .5; cursor: default; }
+      .msg { padding: 12px 14px; border-radius: 4px; margin-top: 16px; }
+      .ok { background: #e6f4ea; color: #137333; }
+      .err { background: #fce8e6; color: #c5221f; }
+      .note { color: #5f6368; font-size: 12px; }
+      .warn { background: #fef7e0; color: #7a5b00; padding: 10px 12px; border-radius: 4px; font-size: 13px; margin: 12px 0; }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1>一時的な管理者権限 申請の確認</h1>
+
+      <? if (view.request) { var r = view.request; ?>
+      <table>
+        <tr><th>申請ID</th><td><?= r.id ?></td></tr>
+        <tr><th>申請日時</th><td><?= r.createdAt ?></td></tr>
+        <tr><th>申請者</th><td><?= r.name ?>（<?= r.email ?>）</td></tr>
+        <tr><th>PC名</th><td><?= r.pc ?></td></tr>
+        <tr><th>利用日</th><td><b><?= r.useDate ?></b>（0:00〜23:59）</td></tr>
+        <tr><th>ソフトウェア</th><td><?= r.software ?></td></tr>
+        <tr><th>入手元</th><td><?= r.source ?></td></tr>
+        <tr><th>利用目的</th><td><?= r.purpose ?></td></tr>
+        <? if (r.managerBy) { ?>
+        <tr><th>上長承認</th><td><?= r.managerBy ?><?= r.managerComment ? '「' + r.managerComment + '」' : '' ?></td></tr>
+        <? } ?>
+        <tr><th>状態</th><td><?= r.status ?></td></tr>
+      </table>
+      <? } ?>
+
+      <? if (!view.ok) { ?>
+        <div class="msg err"><?= view.message ?></div>
+      <? } else { ?>
+        <div class="warn">
+          <?= view.stageLabel ?>として <b><?= view.approver ?></b> の名前で記録されます。
+          <? if (stage === 'it') { ?>ソフトウェアのライセンス・入手元の安全性を確認してください。<? } ?>
+        </div>
+        <label for="comment">コメント（却下する場合は必須）</label>
+        <textarea id="comment" maxlength="1000"></textarea>
+        <div class="actions">
+          <button class="approve" id="btnApprove" onclick="decide('approve')">承認する</button>
+          <button class="reject" id="btnReject" onclick="decide('reject')">却下する</button>
+        </div>
+        <div id="result"></div>
+        <p class="note">このページのリンクはあなた専用です。他の人に転送しないでください。</p>
+      <? } ?>
+    </div>
+
+    <script>
+      var ID = <?= id ?>;
+      var STAGE = <?= stage ?>;
+      var TOKEN = <?= token ?>;
+
+      function decide(decision) {
+        var comment = document.getElementById('comment').value;
+        if (decision === 'reject' && !comment.trim()) {
+          show('却下する場合は理由を入力してください。', false);
+          return;
+        }
+        var label = decision === 'approve' ? '承認' : '却下';
+        if (!confirm(label + 'します。よろしいですか？')) return;
+        setDisabled(true);
+        google.script.run
+          .withSuccessHandler(function (msg) { show(msg, true); })
+          .withFailureHandler(function (e) { show(e.message || String(e), false); setDisabled(false); })
+          .submitDecision(ID, STAGE, TOKEN, decision, comment);
+      }
+      function setDisabled(b) {
+        document.getElementById('btnApprove').disabled = b;
+        document.getElementById('btnReject').disabled = b;
+      }
+      function show(text, ok) {
+        var el = document.getElementById('result');
+        el.className = 'msg ' + (ok ? 'ok' : 'err');
+        el.textContent = text;
+      }
+    </script>
+  </body>
+</html>
