@@ -1,92 +1,81 @@
-# 一時的ローカル管理者権限 申請・自動付与システム
+# 一時的ローカル管理者権限 申請・付与ツール
 
-社員が申請フォームから「管理者権限を使いたい日」を申請し、**上長承認 → 情シス承認** が完了すると、
-**その日の 0:00〜23:59 だけ** 自分の PC のローカル管理者権限が自動で付与され、日付が変わると自動で剥奪される仕組みです。
+社員が申請フォームで「管理者権限を使いたい日」を申請し、**上長承認 → 情シス承認** が完了すると、
+その日に自分の PC で **管理者権限ツール（TempAdmin.exe）** の「付与」ボタンから管理者権限を付けられる仕組みです。
+作業が終わったら「完了」ボタンで解除します。押し忘れても日付が変わると自動で解除されます。
 
-- 対象環境: **Windows PC（オンプレ AD ドメイン参加）** / 申請基盤: **Google Workspace（Googleフォーム + スプレッドシート + Apps Script）**
-- 情シスの作業は「申請内容を見て承認ボタンを押す」だけになります（手動・リモートでのインストール対応が不要に）
+- 対象: **Windows PC（AD ドメイン参加）** / 申請基盤: **Google Workspace（Googleフォーム + スプレッドシート + Apps Script）**
+- 情シスの作業は「申請内容を見て承認ボタンを押す」だけ（手動・リモートでのインストール対応が不要に）
+- 同期サーバーや AD の変更は不要。PC はインターネット（Google）に繋がっていれば使える（VPN 不要）
 
-## 仕組み
+## 社員の操作
 
 ```mermaid
-flowchart LR
-  subgraph Google Workspace
-    F[Googleフォーム<br>申請] --> S[(スプレッドシート<br>Requests / Employees / AuditLog)]
-    S <--> G[Apps Script<br>承認画面・メール・API]
-  end
-  U[社員] -- 申請 --> F
-  G -- 承認依頼メール --> M[上長] -- 承認 --> G
-  G -- 承認依頼メール --> I[情シス] -- 承認 --> G
-  subgraph 社内
-    Y[同期サーバー<br>Sync-TempAdmin.ps1<br>15分ごと] -- グループ追加/削除 --> AD[(Active Directory<br>LA_&lt;PC名&gt;)]
-    AD -- GPO: LA_%ComputerName% を<br>ローカル Administrators に --> PC[社員PC]
-    PC -. 保険: 日付またぎ/オフライン対策<br>Enforce-TempAdmin.ps1 .- PC
-  end
-  Y -- HTTPS ポーリング<br>（社内→外向きのみ） --> G
+sequenceDiagram
+  actor U as 社員
+  participant F as 申請フォーム
+  participant A as 上長・情シス
+  participant T as 管理者権限ツール<br>(TempAdmin.exe)
+  participant S as エージェント<br>(SYSTEM 権限)
+  participant G as Google (承認台帳)
+  U->>F: 利用日・PC名・ソフトを申請
+  F->>A: 承認依頼メール
+  A->>G: 上長承認 → 情シス承認
+  Note over U,G: ── 利用日 ──
+  U->>T: 「付与」
+  T->>S: タスク \TempAdmin\Grant を起動
+  S->>G: 本日・この PC・このユーザーの承認を確認
+  S->>S: ローカル Administrators に追加
+  T-->>U: 「再起動するとAdmin権限が付きます」
+  U->>U: PC 再起動 → インストール作業
+  U->>T: 「完了」
+  T-->>U: 「Admin権限の解除を行います。PCを再起動します。」
+  T->>S: タスク \TempAdmin\Complete を起動
+  S->>S: Administrators から削除
+  S->>G: 完了を報告
+  T->>U: PC 再起動
 ```
 
-### ポイント
+## 押し忘れ・不正への対策
 
-| 項目 | 方式 |
+| 状況 | 動作 |
 |---|---|
-| 権限を与える単位 | PC ごとの AD グループ `LA_<PC名>`。GPO（基本設定 → ローカルユーザーとグループ）で各 PC の Administrators に `CORP\LA_%ComputerName%` を入れておく。普段は空。 |
-| 付与 | 同期サーバーが利用日当日に申請者を `LA_<PC名>` に追加。申請者は UAC の画面で**自分の ID/パスワード**を入力すれば昇格できる（サインアウト不要）。 |
-| 剥奪 | 同期サーバーが 0:00 過ぎに「本日有効な申請」に該当しないメンバーを**全員**削除（突き合わせ方式）。手動で入れられたメンバーも消える。 |
-| サーバー停止時 | API 不通時は「付与すべき人なし」とみなして全員削除。さらに任意で AD の PAM 機能（メンバーシップ有効期限）を使えば、同期サーバーが止まっていても 24:00 で AD 側が自動失効。 |
-| PC 側の取り残し対策 | 日付をまたいでサインインしたままのセッション、オフライン（キャッシュ資格情報）で権限が残る問題を、PC 側のスケジュールタスクで塞ぐ（任意・推奨）。 |
-| 通信 | 社内 → Google への HTTPS（ポーリング）のみ。社内へのインバウンド開放は不要。 |
-| 承認の本人性 | 承認リンクは承認者ごとに個別のワンタイムトークン（シートにはハッシュのみ保存）。誰が承認したかを記録。 |
-| 監査 | スプレッドシートの `AuditLog`、同期サーバーのログ、DC のセキュリティログ（4728/4729）。 |
-
-### 申請の状態遷移
-
-```mermaid
-stateDiagram-v2
-  [*] --> 上長承認待ち: フォーム送信
-  [*] --> 無効: マスタ未登録・日付不正など
-  上長承認待ち --> 情シス承認待ち: 上長承認
-  上長承認待ち --> 却下
-  情シス承認待ち --> 承認済み: 情シス承認
-  情シス承認待ち --> 却下
-  上長承認待ち --> 期限切れ: 利用日を過ぎた
-  情シス承認待ち --> 期限切れ
-  承認済み --> 取消: 情シスが手動で変更
-  state 承認済み {
-    [*] --> 未付与
-    未付与 --> 付与済み: 利用日 0:00〜
-    付与済み --> 剥奪済み: 翌日 0:00〜
-  }
-```
+| 「完了」を押し忘れた | エージェント（毎日 0:00・1 時間ごと・起動時）が利用日を過ぎた付与を自動で解除。サインイン中なら警告を出して 10 分後に再起動 |
+| PC の電源が切れていた / オフライン | 次回起動時に PC 内だけで判定して解除（ネット接続不要）。報告は後で再送 |
+| 利用日の途中で情シスが申請を取り消した | 1 時間以内に検知して解除・再起動 |
+| 管理者の日に、別の管理者アカウントを作る・状態ファイルを消す等 | 許可リスト外の Administrators メンバーを検知して情シスへメール（設定で自動削除も可） |
+| PC から剥奪の報告が来ない | 翌日 12:00 に情シスへ警告メール |
+| 承認なしで「付与」 / 他人の PC・他人の申請 | Google 側で「本日・PC 名・AD ユーザー名」が一致する承認済み申請がなければ付与しない |
+| 一般ユーザーによるエージェントの改ざん | プログラムは `C:\Program Files`、状態・API キーは SYSTEM/Administrators だけが書き込めるフォルダに置く |
 
 ## ディレクトリ構成
 
 ```
-gas/                         Google Apps Script（スプレッドシートにバインド）
-  Code.gs                      申請受付・承認フロー・メール・同期サーバー向け API
-  Approval.html                承認画面
-  appsscript.json              マニフェスト
-onprem/                      同期サーバー（ドメイン参加の Windows Server）
-  Sync-TempAdmin.ps1           付与・剥奪の同期（15分ごと）
-  New-LocalAdminGroups.ps1     全 PC 分の LA_<PC名> グループを事前作成（1日1回）
-  Register-SyncTask.ps1        上記をタスクスケジューラに登録
-  Export-EmployeeMaster.ps1    AD から従業員マスタ CSV を出力
-  TempAdminCommon.ps1          共通関数
-  config.sample.psd1           設定ファイルのひな形
-client/                      社員 PC（GPO で配布）
-  Enforce-TempAdmin.ps1        日付またぎ・オフライン時の権限取り残し対策
+gas/                          Google Apps Script（スプレッドシートにバインド）
+  Code.gs                       申請受付・承認フロー・メール・PC エージェント向け API
+  Approval.html                 承認画面
+  appsscript.json               マニフェスト
+client/                       社員 PC 側
+  exe/TempAdmin.cs              管理者権限ツール（WinForms）のソース
+  exe/build.cmd                 TempAdmin.exe のビルド（Windows 標準の csc.exe を使用、追加インストール不要）
+  exe/app.manifest
+  TempAdminAgent.ps1            SYSTEM 権限で動くエージェント（付与・完了・自動解除・監視）
+  Install-TempAdminClient.ps1   PC へのインストール（GPO スタートアップスクリプトで配布）
+  config.sample.psd1            エージェント設定のひな形
+tools/
+  Export-EmployeeMaster.ps1     AD から従業員マスタ CSV を出力
 docs/
-  setup.md                     構築手順（AD / GPO / GAS / 同期サーバー / テスト）
-  operations.md                運用手順・セキュリティ上の注意・既知の制約
-  user-guide.md                社員向け利用マニュアル（社内ポータル掲載用）
+  setup.md                      構築手順（Google / EXE ビルド / 配布 / テスト）
+  operations.md                 運用手順・セキュリティ上の注意・既知の制約
+  user-guide.md                 社員向け利用マニュアル（社内ポータル掲載用）
 ```
 
 ## 導入の流れ（概要）
 
-1. **AD**: グループ用 OU 作成、サービスアカウントへの権限委任 → [docs/setup.md#1](docs/setup.md#1-active-directory-の準備)
-2. **GPO**: `CORP\LA_%ComputerName%` を Administrators に追加する GPO、UAC 設定、PC 側保険タスク → [docs/setup.md#2](docs/setup.md#2-gpo-の作成)
-3. **Google**: スプレッドシート + Apps Script、`setup()` 実行、Web アプリのデプロイ、従業員マスタ登録 → [docs/setup.md#3](docs/setup.md#3-google-workspace-側申請承認)
-4. **同期サーバー**: スクリプト配置、API キー設定、タスク登録 → [docs/setup.md#4](docs/setup.md#4-同期サーバー)
-5. **テスト** → [docs/setup.md#5](docs/setup.md#5-動作確認)
-6. 社員へ [利用マニュアル](docs/user-guide.md) を案内
+1. **Google**: スプレッドシート + Apps Script、`setup()` 実行、Web アプリのデプロイ、従業員マスタ登録 → [docs/setup.md 1章](docs/setup.md#1-google-workspace-側申請承認)
+2. **EXE のビルドと配布物の準備** → [2章](docs/setup.md#2-配布物の準備)
+3. **GPO で PC に配布** → [3章](docs/setup.md#3-gpo-で-pc-に配布)
+4. **テスト** → [4章](docs/setup.md#4-動作確認)
+5. 社員へ [利用マニュアル](docs/user-guide.md) を案内
 
 運用中の取消・緊急停止・監査・既知の制約は [docs/operations.md](docs/operations.md) を参照してください。

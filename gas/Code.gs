@@ -3,8 +3,9 @@
  *
  * スプレッドシートにバインドして使用する。
  *   申請(Googleフォーム) → 上長承認 → 情シス承認 → APPROVED
- * オンプレの同期サーバー(onprem/Sync-TempAdmin.ps1)が API を定期ポーリングし、
- * 利用日当日だけ AD グループ LA_<PC名> に申請者を追加、日付が変わったら削除する。
+ * 利用日当日、社員が PC で TempAdmin.exe の「付与」を押すと、PC 側エージェント
+ * (client/TempAdminAgent.ps1, SYSTEM 権限) がこの API で承認を確認し、ローカル Administrators に追加する。
+ * 「完了」または日付が変わった時点で外され、結果がこの API に報告される。
  *
  * 初回は setup() を手動実行すること（docs/setup.md 参照）。
  */
@@ -83,7 +84,7 @@ const Q = {
  * 任意プロパティ:
  *   IT_NOTIFY      情シスへの通知先（MLなど）。未設定なら IT_APPROVERS
  *   MAX_DAYS_AHEAD 何日先まで申請可能か（既定 30）
- *   API_KEY        同期サーバー用 API キー（setup() で自動生成）
+ *   API_KEY        PC 側エージェント用 API キー（setup() で自動生成）
  *   FORM_ID        申請フォームID（setup() で自動設定）
  */
 function cfg_(name, def) {
@@ -138,12 +139,12 @@ function setup() {
   // トリガー
   ScriptApp.getProjectTriggers().forEach((t) => ScriptApp.deleteTrigger(t));
   ScriptApp.newTrigger('onFormSubmitHandler').forForm(formId).onFormSubmit().create();
-  ScriptApp.newTrigger('dailyMaintenance').timeBased().atHour(1).everyDays(1).inTimezone(TZ).create();
+  ScriptApp.newTrigger('dailyMaintenance').timeBased().atHour(12).everyDays(1).inTimezone(TZ).create();
 
   const form = FormApp.openById(formId);
   Logger.log('セットアップ完了');
   Logger.log('申請フォームURL: ' + form.getPublishedUrl());
-  Logger.log('API_KEY はスクリプトプロパティを参照してください（同期サーバーに設定）');
+  Logger.log('API_KEY はスクリプトプロパティを参照してください（PC 側エージェントに配布）');
   if (!cfg_('IT_APPROVERS', '')) Logger.log('【要対応】スクリプトプロパティ IT_APPROVERS を設定してください');
   if (!cfg_('WEBAPP_URL', '')) Logger.log('【要対応】Webアプリをデプロイし WEBAPP_URL を設定してください');
 }
@@ -272,11 +273,11 @@ function onFormSubmitHandler(e) {
 }
 
 // ===================================================================
-// Web アプリ（承認画面 / 同期サーバー API）
+// Web アプリ（承認画面 / PC 側エージェント API）
 // ===================================================================
 function doGet(e) {
   const p = (e && e.parameter) || {};
-  if (p.action === 'grants') return apiGrants_(p);
+  if (p.action === 'check') return apiCheck_(p);
 
   // 承認画面
   const t = HtmlService.createTemplateFromFile('Approval');
@@ -296,7 +297,7 @@ function doPost(e) {
   } catch (err) {
     return json_({ ok: false, error: 'invalid json' });
   }
-  if (body.action === 'report') return apiReport_(body);
+  if (body.action === 'client_report') return apiClientReport_(body);
   return json_({ ok: false, error: 'unknown action' });
 }
 
@@ -395,13 +396,13 @@ function submitDecision(id, stage, token, decision, comment) {
       audit_(id, '情シス承認', who, comment);
       sendMail_(
         r.email,
-        `[管理者権限申請] 承認されました: ${r.useDate} に管理者権限が付与されます`,
-        `<p>申請が承認されました。<b>${esc_(r.useDate)} の 0:00〜23:59</b> の間、PC <b>${esc_(r.pc)}</b> で管理者権限が使えます。</p>` +
+        `[管理者権限申請] 承認されました: ${r.useDate} に管理者権限を使えます`,
+        `<p>申請が承認されました。<b>${esc_(r.useDate)}</b> に PC <b>${esc_(r.pc)}</b> で管理者権限を使えます。</p>` +
           usageGuideHtml_() +
           summaryTable_(r),
         r.managerEmail
       );
-      return '承認しました。利用日に自動で権限が付与されます。';
+      return '承認しました。申請者は利用日に管理者権限ツールから権限を付与できます。';
     }
     throw new Error('不正な操作です');
   } finally {
@@ -421,93 +422,108 @@ function notifyRejected_(r, by, comment) {
 function usageGuideHtml_() {
   return (
     '<h3 style="font-size:14px">使い方</h3><ol style="font-size:13px">' +
-    '<li>当日、会社ネットワーク（社外の場合はVPN）に接続してください。権限は 0:00 以降、最大15分程度で反映されます。</li>' +
-    '<li>インストーラーを実行し、ユーザーアカウント制御（UAC）の画面が出たら<b>ご自身のIDとパスワード</b>を入力してください。サインアウトは不要です。</li>' +
-    '<li>日付が変わると権限は自動で外れます。当日中に作業を終えてください。</li>' +
+    '<li>利用日に、インターネットに接続した状態でスタートメニューの<b>「管理者権限ツール」</b>を起動し、<b>「付与」</b>をクリックします。</li>' +
+    '<li>「再起動すると管理者権限が付きます」と表示されたら PC を再起動します。</li>' +
+    '<li>インストール等の作業が終わったら、ツールの<b>「完了」</b>をクリックします。管理者権限が解除され、PC が再起動します。</li>' +
+    '<li>「完了」を押し忘れても、日付が変わると自動で解除されます（作業中なら 10 分後に再起動されます）。</li>' +
     '</ol>'
   );
 }
 
 // ===================================================================
-// 同期サーバー API
+// PC 側エージェント（TempAdminAgent.ps1）向け API
 // ===================================================================
 /**
- * GET ?action=grants&date=yyyy-MM-dd&key=...
- *  active: 当日付与すべき申請
- *  revoke: 付与済みだが、もう有効でない申請（剥奪を報告してもらう対象）
+ * GET ?action=check&key=...&pc=PC-01&user=yamada&date=yyyy-MM-dd
+ *  指定 PC・ユーザー・日付で「承認済み」かつ「まだ完了/剥奪していない」申請があるか。
+ *  → { ok:true, found:true, request:{id, software, useDate} } / { ok:true, found:false, reason }
  */
-function apiGrants_(p) {
+function apiCheck_(p) {
   if (!checkKey_(p.key)) return json_({ ok: false, error: 'unauthorized' });
+  const pc = String(p.pc || '').trim().toUpperCase();
+  const user = String(p.user || '').trim().toLowerCase();
   const date = String(p.date || '');
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return json_({ ok: false, error: 'invalid date' });
+  if (!/^[A-Z0-9-]{1,15}$/.test(pc) || !user || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    return json_({ ok: false, error: 'invalid parameter' });
+  }
+  if (date !== today_()) return json_({ ok: true, found: false, reason: 'PC の日付がサーバーと一致しません（PC の時刻設定を確認してください）' });
 
-  const active = [];
-  const revoke = [];
-  allRequests_().forEach(({ r }) => {
-    const isActive = r.status === STATUS.APPROVED && r.useDate === date;
-    if (isActive) {
-      active.push({ id: r.id, user: r.adUser, pc: r.pc, software: r.software, granted: r.grantStatus === GRANT.GRANTED });
-    } else if (r.grantStatus === GRANT.GRANTED) {
-      revoke.push({ id: r.id, user: r.adUser, pc: r.pc });
-    }
-  });
-  return json_({ ok: true, date: date, serverTime: now_(), active: active, revoke: revoke });
+  const mine = allRequests_()
+    .map((x) => x.r)
+    .filter((r) => r.pc === pc && r.adUser.toLowerCase() === user && r.useDate === date);
+  const usable = mine.find((r) => r.status === STATUS.APPROVED && r.grantStatus !== GRANT.REVOKED);
+  if (usable) {
+    return json_({ ok: true, found: true, request: { id: usable.id, software: usable.software, useDate: usable.useDate } });
+  }
+  let reason = `本日（${date}）この PC（${pc}）で承認済みの申請がありません。`;
+  if (mine.some((r) => r.status === STATUS.APPROVED && r.grantStatus === GRANT.REVOKED)) {
+    reason = '本日の申請はすでに「完了」済みです。再度必要な場合は新しく申請してください。';
+  } else if (mine.some((r) => r.status === STATUS.PENDING_MANAGER || r.status === STATUS.PENDING_IT)) {
+    reason = '本日の申請はまだ承認されていません（' + mine.find((r) => r.status === STATUS.PENDING_MANAGER || r.status === STATUS.PENDING_IT).status + '）。';
+  } else if (mine.some((r) => r.status === STATUS.CANCELLED)) {
+    reason = '本日の申請は取り消されています。';
+  }
+  return json_({ ok: true, found: false, reason: reason });
 }
 
-/** POST {action:'report', key, results:[{id, event:'granted'|'revoked'|'error', message}]} */
-function apiReport_(body) {
+/**
+ * POST { action:'client_report', key, pc, user, id, event, message }
+ *  event: granted   … 「付与」で管理者に追加した
+ *         completed … 「完了」で管理者から外した
+ *         expired   … 日付が変わったため自動で外した
+ *         cancelled … 申請が取り消されたため自動で外した
+ *         alert     … 想定外の管理者メンバーを検知した（id 不要）
+ */
+function apiClientReport_(body) {
   if (!checkKey_(body.key)) return json_({ ok: false, error: 'unauthorized' });
-  const results = Array.isArray(body.results) ? body.results : [];
-  if (!results.length) return json_({ ok: true, updated: 0 });
+  const pc = String(body.pc || '').trim().toUpperCase();
+  const user = String(body.user || '').trim().toLowerCase();
+  const event = String(body.event || '');
+  const msg = String(body.message || '').slice(0, 1000);
+  const actor = `PC:${pc} (${user})`;
+
+  if (event === 'alert') {
+    audit_('', '警告', actor, msg);
+    sendMail_(
+      cfg_('IT_NOTIFY', itApprovers_().join(',')),
+      `[管理者権限申請] 警告: ${pc} で想定外の管理者を検知`,
+      `<p>PC <b>${esc_(pc)}</b> のローカル Administrators に、許可されていないメンバーが見つかりました。</p>` +
+        `<p style="color:#b00;white-space:pre-wrap">${esc_(msg)}</p>`
+    );
+    return json_({ ok: true });
+  }
 
   const lock = LockService.getScriptLock();
   lock.waitLock(30000);
-  let updated = 0;
   try {
-    const byId = {};
-    allRequests_().forEach((x) => (byId[x.r.id] = x));
-    results.forEach((res) => {
-      const x = byId[res.id];
-      if (!x) return;
-      const r = x.r;
-      const msg = String(res.message || '').slice(0, 500);
-      if (res.event === 'granted') {
-        if (r.grantStatus === GRANT.GRANTED) return;
-        r.grantStatus = GRANT.GRANTED;
-        r.grantedAt = now_();
-        r.grantMessage = msg;
-        audit_(r.id, '権限付与', 'sync-server', `${r.adUser} -> LA_${r.pc} ${msg}`);
-        sendMail_(
-          r.email,
-          `[管理者権限申請] 管理者権限が付与されました (${r.pc})`,
-          `<p>PC <b>${esc_(r.pc)}</b> で本日 23:59 まで管理者権限が使えます。</p>` + usageGuideHtml_()
-        );
-      } else if (res.event === 'revoked') {
-        if (r.grantStatus === GRANT.REVOKED) return;
-        r.grantStatus = GRANT.REVOKED;
-        r.revokedAt = now_();
-        r.grantMessage = msg;
-        audit_(r.id, '権限剥奪', 'sync-server', `${r.adUser} -> LA_${r.pc} ${msg}`);
-      } else if (res.event === 'error') {
-        if (r.grantStatus === GRANT.ERROR && r.grantMessage === msg) return; // 同じエラーの連続通知を抑止
-        r.grantStatus = GRANT.ERROR;
-        r.grantMessage = msg;
-        audit_(r.id, '付与エラー', 'sync-server', msg);
-        sendMail_(
-          cfg_('IT_NOTIFY', itApprovers_().join(',')),
-          `[管理者権限申請] 付与エラー (${r.id} ${r.pc})`,
-          `<p>同期サーバーで権限付与に失敗しました。</p><p style="color:#b00">${esc_(msg)}</p>` + summaryTable_(r)
-        );
-      } else {
-        return;
-      }
-      writeRequest_(x.row, r);
-      updated++;
-    });
+    const x = findRequest_(String(body.id || ''));
+    // 他人・他 PC の申請は更新させない
+    if (!x || x.r.pc !== pc || x.r.adUser.toLowerCase() !== user) return json_({ ok: false, error: 'request not found' });
+    const r = x.r;
+    if (event === 'granted') {
+      if (r.grantStatus === GRANT.GRANTED) return json_({ ok: true, updated: 0 });
+      r.grantStatus = GRANT.GRANTED;
+      r.grantedAt = body.at || now_();
+      r.grantMessage = msg;
+      audit_(r.id, '権限付与', actor, msg);
+    } else if (event === 'completed' || event === 'expired' || event === 'cancelled') {
+      if (r.grantStatus === GRANT.REVOKED) return json_({ ok: true, updated: 0 });
+      const label = { completed: '完了ボタン', expired: '日付変更による自動剥奪', cancelled: '申請取消による自動剥奪' }[event];
+      r.grantStatus = GRANT.REVOKED;
+      r.revokedAt = body.at || now_();
+      r.grantMessage = label + (msg ? ' / ' + msg : '');
+      audit_(r.id, '権限剥奪', actor, r.grantMessage);
+    } else if (event === 'error') {
+      r.grantMessage = msg;
+      audit_(r.id, 'エラー', actor, msg);
+    } else {
+      return json_({ ok: false, error: 'unknown event' });
+    }
+    writeRequest_(x.row, r);
+    return json_({ ok: true, updated: 1 });
   } finally {
     lock.releaseLock();
   }
-  return json_({ ok: true, updated: updated });
 }
 
 function checkKey_(key) {
@@ -516,13 +532,14 @@ function checkKey_(key) {
 }
 
 // ===================================================================
-// 日次メンテナンス（未承認のまま利用日を過ぎた申請を期限切れに）
+// 日次メンテナンス（未承認のまま利用日を過ぎた申請を期限切れに / 剥奪漏れの検知）
 // ===================================================================
 function dailyMaintenance() {
   const lock = LockService.getScriptLock();
   lock.waitLock(30000);
   try {
     const today = today_();
+    const unrevoked = [];
     allRequests_().forEach(({ row, r }) => {
       if ((r.status === STATUS.PENDING_MANAGER || r.status === STATUS.PENDING_IT) && r.useDate < today) {
         r.status = STATUS.EXPIRED;
@@ -537,7 +554,20 @@ function dailyMaintenance() {
             summaryTable_(r)
         );
       }
+      // 前日以前に付与されたのに剥奪の報告が無い → PC 側で解除できていない可能性
+      if (r.grantStatus === GRANT.GRANTED && r.useDate < today) {
+        unrevoked.push(r);
+      }
     });
+    if (unrevoked.length) {
+      sendMail_(
+        cfg_('IT_NOTIFY', itApprovers_().join(',')),
+        `[管理者権限申請] 警告: 剥奪が確認できていない付与が ${unrevoked.length} 件あります`,
+        '<p>利用日を過ぎても PC から剥奪の報告がありません。PC が起動していない（次回起動時に自動で剥奪されます）か、' +
+          'エージェントが停止・改ざんされている可能性があります。PC のローカル Administrators を確認してください。</p>' +
+          unrevoked.map((r) => summaryTable_(r)).join('<hr>')
+      );
+    }
   } finally {
     lock.releaseLock();
   }
